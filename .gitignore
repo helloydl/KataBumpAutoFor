@@ -1,8 +1,7 @@
-node_modules/
-login.json
-ChromeData_Katabump/
+__pycache__/
+*.pyc
+*.png
+sing-box
+sing-box-config.json
+sing-box*.log
 .env
-*.log
-.DS_Store
-photo/
-.renewal-cache.json

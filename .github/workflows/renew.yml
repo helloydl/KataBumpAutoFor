@@ -1,75 +1,133 @@
-name: Katabump Auto Renew
+name: Auto Renew KataBump
 
 on:
   schedule:
-    # 每天 UTC 0点 (北京时间 8点) 运行
-    - cron: '0 0 * * *'
-  workflow_dispatch: # 允许手动触发
-
-permissions:
-  contents: write
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+    - cron: '30 22 */2 * *' # 每 2 天 UTC 22:30（北京时间 06:30）执行一次
+  workflow_dispatch:
 
 jobs:
-  renew:
-    runs-on: ubuntu-latest
-    
+  Renew-katabump:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
     steps:
-    - uses: actions/checkout@v5
-    
-    - name: Setup Node.js
-      uses: actions/setup-node@v5
-      with:
-        node-version: '26'
+      - name: 🎲 随机延迟防风控（仅定时触发）
+        if: github.event_name == 'schedule'
+        run: |
+          DELAY=$((RANDOM % 600))
+          echo "⏳ 随机等待 ${DELAY} 秒（约 $((DELAY / 60)) 分钟）后再执行..."
+          sleep "$DELAY"
 
-    - name: Install Dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y xvfb
-        npm install
-        npx playwright install chromium
-        npx playwright install-deps chromium
+      - uses: actions/checkout@v6
 
-    - name: Diagnose Chrome
-      run: |
-        which google-chrome || true
-        which google-chrome-stable || true
-        which chromium || true
-        which chromium-browser || true
-        ls -l /usr/bin/google-chrome* /usr/bin/chromium* 2>/dev/null || true
-        google-chrome --version || true
-        google-chrome-stable --version || true
-        chromium --version || true
-        node -e "const { chromium } = require('playwright'); console.log('Playwright Chromium:', chromium.executablePath())"
-      
-    - name: Run Renew Script
-      env:
-        # 将 USERS_JSON 配置在 GitHub Repository Secrets 中
-        # 格式: [{"username": "xxx", "password": "xxx"}, ...]
-        USERS_JSON: ${{ secrets.USERS_JSON }}
-        HTTP_PROXY: ${{ secrets.HTTP_PROXY }}
-        TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-        TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-      # 使用 xvfb-run 模拟有头环境运行
-      run: xvfb-run --auto-servernum --server-args="-screen 0 1280x720x24" node action_renew.js
+      - name: ⚙ 设置 Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
 
-    - name: Persist renewal date cache
-      if: always()
-      run: |
-        if [ ! -f .renewal-cache.json ]; then
-          echo "No renewal cache to persist."
-          exit 0
-        fi
-        git config user.name "github-actions[bot]"
-        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-        git add -f .renewal-cache.json
-        if git diff --cached --quiet; then
-          echo "Renewal cache unchanged."
-          exit 0
-        fi
-        git commit -m "Update renewal date cache"
-        git pull --rebase
-        git push
+      - name: 🛠️ 安装系统依赖和 Python 依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk jq wget iproute2
+          pip install seleniumbase "requests[socks]"
+          seleniumbase install chromedriver
 
+      - name: ⚙ 设置代理 (可选 sing-box，强制 ipv4_only 本地解析)
+        env:
+          NODE_LINK: ${{ secrets.NODE_LINK }}
+        run: |
+          set +e
+          if [ -z "$NODE_LINK" ]; then
+            echo "ℹ️ 未配置 NODE_LINK，跳过代理直接运行"
+            echo "USE_PROXY=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          bash scripts/setup_proxy.sh
+
+          if [ -f sing-box-config.json ]; then
+            PROXY_TAG=$(jq -r '.outbounds[] | select(.type != "direct" and .type != "block" and .type != "dns") | .tag' sing-box-config.json | head -n 1)
+            if [ -n "$PROXY_TAG" ]; then
+              echo "=== 修正 sing-box: 强制客户端 ipv4_only 解析，且 CF 挑战与 KataBump 走 $PROXY_TAG ==="
+              jq --arg ptag "$PROXY_TAG" '
+                .dns = {
+                  "servers": [{"type": "udp", "tag": "dns-ipv4", "server": "1.1.1.1"}],
+                  "strategy": "ipv4_only"
+                } |
+                .route = (.route // {}) |
+                .route.default_domain_resolver = {"server": "dns-ipv4", "strategy": "ipv4_only"} |
+                .route.rules = (
+                  [
+                    {"action": "resolve", "server": "dns-ipv4", "strategy": "ipv4_only"},
+                    {"domain_suffix": ["challenges.cloudflare.com", "cloudflare.com", "katabump.com"], "outbound": $ptag}
+                  ] + (.route.rules // [])
+                ) |
+                .route.final = $ptag
+              ' sing-box-config.json > sing-box-config.tmp
+
+              if ./sing-box check -c sing-box-config.tmp; then
+                mv sing-box-config.tmp sing-box-config.json
+                pkill -f sing-box || true
+                sleep 1
+                nohup ./sing-box run -c sing-box-config.json > sing-box.log 2>&1 &
+                sleep 3
+              else
+                echo "⚠️ sing-box 配置校验未通过，保留原配置"
+                rm -f sing-box-config.tmp
+              fi
+            fi
+          fi
+
+          if ss -tulpn | grep -q 1080; then
+            echo "USE_PROXY=true" >> "$GITHUB_ENV"
+            echo "=== 代理出口检测 ==="
+            curl -x socks5h://127.0.0.1:1080 -m 12 -s https://api.ip.sb/ip || echo "PROXY_IP_CHECK_FAILED"
+            echo ""
+            curl -x socks5h://127.0.0.1:1080 -m 12 -sI https://dashboard.katabump.com/auth/login | head -n 5 || true
+          else
+            echo "⚠️ 1080 端口未监听，回退为直连模式"
+            echo "USE_PROXY=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: 🚀 运行 KataBump 自动续期脚本
+        env:
+          EMAIL: ${{ secrets.EMAIL }}
+          PASSWORD: ${{ secrets.PASSWORD }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          IS_PROXY: ${{ env.USE_PROXY }}
+          PROXY_SERVER: "socks5://127.0.0.1:1080"
+          HEADLESS: "false"
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" python3 app.py
+
+      - name: 📷 失败时脱敏日志
+        if: failure()
+        run: |
+          if [ -f sing-box.log ]; then
+            sed -E 's#(://)[^@ ]+@#\1***@#g' sing-box.log > sing-box-safe.log
+          fi
+
+      - name: 📦 上传调试产物
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-artifacts
+          retention-days: 3
+          path: |
+            *.png
+            sing-box-safe.log
+          if-no-files-found: ignore
+
+      - name: 🧽 清理进程和临时文件
+        if: always()
+        run: |
+          pkill -f sing-box || true
+          pkill -f chromedriver || true
+          pkill -f chrome || true
+          pkill -f Xvfb || true
+          rm -f sing-box sing-box-config.json sing-box.log sing-box-safe.log
