@@ -196,16 +196,31 @@ def click_turnstile(sb, prefer_coords: bool = False) -> bool:
             box.scrollIntoView({block: 'center', inline: 'center'});
             var r = box.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) return null;
-            return {cx: Math.round(r.left + 28), cy: Math.round(r.top + r.height / 2)};
+            var chromeTop = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0));
+            var chromeLeft = Math.max(0, Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2));
+            return {
+                vx: Math.round(r.left + 28),
+                vy: Math.round(r.top + r.height / 2),
+                sx: Math.round((window.screenX || 0) + chromeLeft + r.left + 28),
+                sy: Math.round((window.screenY || 0) + chromeTop + r.top + r.height / 2)
+            };
         })()
     """)
-    if isinstance(coords, dict) and hasattr(sb.cdp, "gui_click_x_y"):
-        try:
-            print(f"🖱️ 滚动后 CDP 坐标点击 ({coords['cx']},{coords['cy']})")
-            sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-            return True
-        except Exception as e:
-            print(f"⚠️ CDP 坐标点击失败: {e}")
+    if isinstance(coords, dict):
+        if hasattr(sb.cdp, "gui_click_x_y"):
+            try:
+                print(f"🖱️ 滚动后屏幕坐标点击 ({coords['sx']},{coords['sy']}) [视口 ({coords['vx']},{coords['vy']})]")
+                sb.cdp.gui_click_x_y(int(coords["sx"]), int(coords["sy"]))
+                return True
+            except Exception as e:
+                print(f"⚠️ CDP 屏幕坐标点击失败: {e}")
+        if hasattr(sb.cdp, "mouse_click"):
+            try:
+                print(f"🖱️ CDP 视口 mouse_click ({coords['vx']},{coords['vy']})")
+                sb.cdp.mouse_click(int(coords["vx"]), int(coords["vy"]))
+                return True
+            except Exception as e:
+                print(f"⚠️ CDP mouse_click 失败: {e}")
     return False
 
 
